@@ -2,6 +2,8 @@
 #define _TAB5_AUDIO_CODEC_H
 
 #include "audio_codec.h"
+#include <atomic>
+#include <cstdint>
 #include <esp_codec_dev.h>
 #include <esp_codec_dev_defaults.h>
 
@@ -32,6 +34,9 @@ public:
     virtual void SetOutputVolume(int volume) override;
     virtual void EnableInput(bool enable) override;
     virtual void EnableOutput(bool enable) override;
+
+    // Returns current real-time speech output amplitude envelope [0..100] for mouth lip-sync.
+    static uint8_t GetCurrentMouthLevel();
 };
 
 #endif // _TAB5_AUDIO_CODEC_H

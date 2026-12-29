@@ -1,10 +1,19 @@
 #include "tab5_audio_codec.h"
 
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <driver/i2c.h>
 #include <driver/i2s_tdm.h>
+#include <algorithm>
+#include <cstdlib>
 
 #define TAG "Tab5AudioCodec"
+
+namespace {
+std::atomic<uint8_t> g_mouth_open_level{0};
+std::atomic<uint32_t> g_last_audio_write_tick{0};
+}  // namespace
 
 Tab5AudioCodec::Tab5AudioCodec(void* i2c_master_handle, int input_sample_rate, int output_sample_rate,
     gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
@@ -225,6 +234,7 @@ void Tab5AudioCodec::EnableOutput(bool enable) {
         ESP_ERROR_CHECK(esp_codec_dev_open(output_dev_, &fs));
         ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
     } else {
+        g_mouth_open_level.store(0, std::memory_order_relaxed);
         ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
     }
     AudioCodec::EnableOutput(enable);
@@ -239,7 +249,46 @@ int Tab5AudioCodec::Read(int16_t* dest, int samples) {
 
 int Tab5AudioCodec::Write(const int16_t* data, int samples) {
     if (output_enabled_) {
+        if (data != nullptr && samples > 0) {
+            int64_t abs_sum = 0;
+            int32_t peak = 0;
+            int count = 0;
+            for (int i = 0; i < samples; i += 4) {
+                int32_t v = std::abs(static_cast<int32_t>(data[i]));
+                abs_sum += v;
+                if (v > peak) {
+                    peak = v;
+                }
+                count++;
+            }
+            int32_t avg = (count > 0) ? static_cast<int32_t>(abs_sum / count) : 0;
+            int target = 0;
+            if (avg > 160) {
+                // Speech envelope mapping: responsive on normal syllables, wide open on loud vowels.
+                int base = ((avg - 160) * 85) / 3800;
+                int accent = (peak > 2800) ? (((peak - 2800) * 28) / 11000) : 0;
+                target = std::clamp(base + accent, 8, 100);
+            }
+            int prev = g_mouth_open_level.load(std::memory_order_relaxed);
+            int next = (target >= prev) ? (prev + ((target - prev) * 3) / 4)
+                                        : (prev - ((prev - target) * 2) / 5);
+            g_mouth_open_level.store(static_cast<uint8_t>(std::clamp(next, 0, 100)),
+                                     std::memory_order_relaxed);
+            g_last_audio_write_tick.store(static_cast<uint32_t>(xTaskGetTickCount()),
+                                          std::memory_order_relaxed);
+        }
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
+    } else {
+        g_mouth_open_level.store(0, std::memory_order_relaxed);
     }
     return samples;
+}
+
+uint8_t Tab5AudioCodec::GetCurrentMouthLevel() {
+    uint32_t last_tick = g_last_audio_write_tick.load(std::memory_order_relaxed);
+    uint32_t now_tick = static_cast<uint32_t>(xTaskGetTickCount());
+    if (last_tick == 0 || (now_tick - last_tick) > pdMS_TO_TICKS(90)) {
+        return 0;
+    }
+    return g_mouth_open_level.load(std::memory_order_relaxed);
 }

@@ -44,6 +44,11 @@ bool Assets::FindPartition(Assets* assets) {
     assets->partition_ = esp_partition_find_first(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY,
                                                   PARTITION_LABEL);
     if (assets->partition_ == nullptr) {
+        // Fallback for bootloaders/launchers (e.g. M5Launcher) that mount data/spiffs under "spiffs"
+        assets->partition_ = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                      ESP_PARTITION_SUBTYPE_DATA_SPIFFS, nullptr);
+    }
+    if (assets->partition_ == nullptr) {
         ESP_LOGI(TAG, "No assets partition found");
         return false;
     }

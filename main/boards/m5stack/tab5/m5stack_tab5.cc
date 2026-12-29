@@ -10,7 +10,10 @@
 #include "config.h"
 #include "esp_video.h"
 #include "esp_video_init.h"
+#include "mcp_server.h"
 #include "tab5_audio_codec.h"
+#include "tab5_face_display.h"
+#include "tab5_face_tracker.h"
 #include "wifi_board.h"
 
 #include <driver/gpio.h>
@@ -19,6 +22,7 @@
 #include <esp_idf_version.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
+#include <esp_lvgl_port.h>
 #include <cstring>
 #include "esp_check.h"
 #include "esp_lcd_mipi_dsi.h"
@@ -96,11 +100,13 @@ class M5StackTab5Board : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_;
     Button boot_button_;
-    LcdDisplay* display_;
+    Tab5FaceDisplay* display_ = nullptr;
     EspVideo* camera_ = nullptr;
+    Tab5FaceTracker face_tracker_;
     Pi4ioe1* pi4ioe1_;
     Pi4ioe2* pi4ioe2_;
     esp_lcd_touch_handle_t touch_ = nullptr;
+    lv_indev_t* touch_indev_ = nullptr;
 
     void InitializeI2c() {
         i2c_master_bus_config_t i2c_bus_cfg = {
@@ -255,7 +261,13 @@ private:
                 .disable_control_phase = 1,
             }
 	    };
-        tp_io_config.dev_addr = ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS_BACKUP; // 更改 GT911 地址 
+        uint16_t gt911_addr = ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS_BACKUP;
+        if (i2c_master_probe(i2c_bus_, gt911_addr, pdMS_TO_TICKS(100)) != ESP_OK &&
+            i2c_master_probe(i2c_bus_, ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS, pdMS_TO_TICKS(100)) ==
+                ESP_OK) {
+            gt911_addr = ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS;
+        }
+        tp_io_config.dev_addr = gt911_addr;
         tp_io_config.scl_speed_hz = 100000;
         esp_lcd_new_panel_io_i2c(i2c_bus_, &tp_io_config, &tp_io_handle);
         esp_lcd_touch_new_i2c_gt911(tp_io_handle, &tp_cfg, &touch_);
@@ -297,7 +309,7 @@ private:
             .dpi_clock_freq_mhz = 60,
             .in_color_format = LCD_COLOR_FMT_RGB565,
             .out_color_format = LCD_COLOR_FMT_RGB565,
-            .num_fbs = 2,
+            .num_fbs = 1,
             .video_timing = {
                 .h_size = DISPLAY_WIDTH,
                 .v_size = DISPLAY_HEIGHT,
@@ -337,8 +349,7 @@ private:
         ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
 
-        display_ = new MipiLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X,
-                                      DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        display_ = new Tab5FaceDisplay(panel_io, panel, &face_tracker_);
     }
 
     void InitializeSt712xDisplay(St712xPanel panel_type) {
@@ -457,10 +468,9 @@ private:
             goto err;
         }
 
-        display_ = new MipiLcdDisplay(io, disp_panel, 720, 1280, DISPLAY_OFFSET_X,
-                                      DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        display_ = new Tab5FaceDisplay(io, disp_panel, &face_tracker_);
 
-        ESP_LOGI(TAG, "%s display initialized with resolution %dx%d", panel_name, 720, 1280);
+        ESP_LOGI(TAG, "%s display initialized in 1280x720 landscape (native %dx%d)", panel_name, 720, 1280);
 
         return;
 
@@ -503,6 +513,45 @@ private:
         ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_st7123(tp_io_handle, &tp_cfg, &touch_));
     }
 
+    void RegisterTouchInput() {
+        if (touch_ == nullptr || display_ == nullptr) {
+            return;
+        }
+        lvgl_port_touch_cfg_t touch_cfg = {};
+        touch_cfg.disp = lv_display_get_default();
+        touch_cfg.handle = touch_;
+        touch_indev_ = lvgl_port_add_touch(&touch_cfg);
+        if (touch_indev_ != nullptr) {
+            ESP_LOGI(TAG, "Registered Tab5 touch input with LVGL (landscape rotation)");
+        } else {
+            ESP_LOGW(TAG, "Failed to register Tab5 touch input with LVGL");
+        }
+    }
+
+    void InitializeMcpTools() {
+        auto& mcp = McpServer::GetInstance();
+        mcp.AddTool(
+            "self.face_tracker.get_status",
+            "Get real-time front-camera human face tracking status and user position in front of the screen.",
+            PropertyList(),
+            [this](const PropertyList&) -> ToolResult {
+                Tab5FaceState st = face_tracker_.GetState();
+                cJSON* root = cJSON_CreateObject();
+                cJSON_AddBoolToObject(root, "face_detected", st.detected);
+                if (st.detected) {
+                    const char* h_pos = (st.cx < 0.36f) ? "left" : ((st.cx > 0.64f) ? "right" : "center");
+                    const char* v_pos = (st.cy < 0.36f) ? "top" : ((st.cy > 0.64f) ? "bottom" : "middle");
+                    float box_w = st.box_x2 - st.box_x1;
+                    const char* dist = (box_w > 0.30f) ? "close" : ((box_w < 0.14f) ? "far" : "medium");
+                    cJSON_AddStringToObject(root, "horizontal", h_pos);
+                    cJSON_AddStringToObject(root, "vertical", v_pos);
+                    cJSON_AddStringToObject(root, "distance", dist);
+                    cJSON_AddNumberToObject(root, "confidence", st.score);
+                }
+                return ReturnValue(root);
+            });
+    }
+
     void InitializeDisplay() {
         ResetLcdAndTouch();
 
@@ -517,16 +566,62 @@ private:
             InitializeIli9881cDisplay();
             InitializeGt911TouchPad();
         }
+        RegisterTouchInput();
+    }
+
+    void PulseCameraReset() {
+        if (pi4ioe1_ == nullptr) {
+            return;
+        }
+        uint8_t value = pi4ioe1_->ReadOutSet();
+        clrbit(value, 6);  // P6 = CAM_RST low
+        pi4ioe1_->WriteOutSet(value);
+        vTaskDelay(pdMS_TO_TICKS(25));
+
+        setbit(value, 6);  // P6 = CAM_RST high
+        pi4ioe1_->WriteOutSet(value);
+        vTaskDelay(pdMS_TO_TICKS(60));
     }
 
     void InitializeCamera() {
-        esp_cam_sensor_xclk_handle_t xclk_handle = NULL;
-        esp_cam_sensor_xclk_config_t cam_xclk_config = {};
+        // 1. First match our hardware-verified Tab5 camera bringup:
+        //    Pulse PI4IOE1.P6 (CAM_RST), use 100kHz shared I2C SCCB, dont_init_ldo=true,
+        //    and do NOT drive GPIO36 against Tab5's onboard 24MHz camera oscillator.
+        PulseCameraReset();
 
+        esp_video_init_sccb_config_t sccb_config = {};
+        sccb_config.init_sccb = false;
+        sccb_config.i2c_handle = i2c_bus_;
+        sccb_config.freq = 100000;
+
+        esp_video_init_csi_config_t csi_config = {};
+        csi_config.sccb_config = sccb_config;
+        csi_config.reset_pin = GPIO_NUM_NC;
+        csi_config.pwdn_pin = GPIO_NUM_NC;
+        csi_config.dont_init_ldo = true;
+
+        esp_video_init_config_t video_config = {};
+        video_config.csi = &csi_config;
+
+        camera_ = new EspVideo(video_config);
+        if (camera_ != nullptr && camera_->HasDevice()) {
+            ESP_LOGI(TAG, "Tab5 MIPI-CSI camera initialized (onboard 24MHz clock, fmt=0x%08lx)",
+                     static_cast<unsigned long>(camera_->sensor_format()));
+            return;
+        }
+
+        // 2. Fallback for Tab5 revisions without an onboard crystal: route 24MHz XCLK on GPIO36.
+        ESP_LOGW(TAG, "Primary camera probe failed; retrying with 24MHz XCLK on GPIO%d",
+                 static_cast<int>(CAMERA_MCLK));
+        delete camera_;
+        camera_ = nullptr;
+
+        esp_cam_sensor_xclk_handle_t xclk_handle = nullptr;
+        esp_cam_sensor_xclk_config_t cam_xclk_config = {};
 #if CONFIG_CAMERA_XCLK_USE_ESP_CLOCK_ROUTER
         if (esp_cam_sensor_xclk_allocate(ESP_CAM_SENSOR_XCLK_ESP_CLOCK_ROUTER, &xclk_handle) == ESP_OK) {
             cam_xclk_config.esp_clock_router_cfg.xclk_pin = CAMERA_MCLK;
-            cam_xclk_config.esp_clock_router_cfg.xclk_freq_hz = 12000000; // 12MHz
+            cam_xclk_config.esp_clock_router_cfg.xclk_freq_hz = 24000000;  // 24MHz for SC202CS/SC2336
             (void)esp_cam_sensor_xclk_start(xclk_handle, &cam_xclk_config);
         }
 #elif CONFIG_CAMERA_XCLK_USE_LEDC
@@ -534,28 +629,13 @@ private:
             cam_xclk_config.ledc_cfg.timer = LEDC_TIMER_0;
             cam_xclk_config.ledc_cfg.clk_cfg = LEDC_AUTO_CLK;
             cam_xclk_config.ledc_cfg.channel = LEDC_CHANNEL_0;
-            cam_xclk_config.ledc_cfg.xclk_freq_hz = 12000000; // 12MHz
+            cam_xclk_config.ledc_cfg.xclk_freq_hz = 24000000;  // 24MHz
             cam_xclk_config.ledc_cfg.xclk_pin = CAMERA_MCLK;
             (void)esp_cam_sensor_xclk_start(xclk_handle, &cam_xclk_config);
         }
 #endif
-
-        esp_video_init_sccb_config_t sccb_config = {
-            .init_sccb = false,
-            .i2c_handle = i2c_bus_,
-            .freq = 400000,
-        };
-
-        esp_video_init_csi_config_t csi_config = {
-            .sccb_config = sccb_config,
-            .reset_pin = GPIO_NUM_NC,
-            .pwdn_pin = GPIO_NUM_NC,
-        };
-
-        esp_video_init_config_t video_config = {
-            .csi = &csi_config,
-        };
-
+        PulseCameraReset();
+        csi_config.dont_init_ldo = false;
         camera_ = new EspVideo(video_config);
     }
 
@@ -566,6 +646,8 @@ public:
         InitializePi4ioe();
         InitializeDisplay();  // Auto-detect and initialize display + touch
         InitializeCamera();
+        face_tracker_.Start(camera_);
+        InitializeMcpTools();
         InitializeButtons();
         SetChargeQcEn(true);
         SetChargeEn(true);

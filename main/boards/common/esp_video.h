@@ -3,6 +3,7 @@
 
 #include <lvgl.h>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -38,12 +39,12 @@ private:
         v4l2_pix_fmt_t format = 0;
     } frame_;
     v4l2_pix_fmt_t sensor_format_ = 0;
-#ifdef CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
     uint16_t sensor_width_ = 0;
     uint16_t sensor_height_ = 0;
-#endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
     int video_fd_ = -1;
     bool streaming_on_ = false;
+    mutable std::mutex v4l2_mutex_;
+    void* scale_ppa_client_ = nullptr;
     struct MmapBuffer {
         void* start = nullptr;
         size_t length = 0;
@@ -61,6 +62,14 @@ public:
 
     virtual void SetExplainUrl(const std::string& url, const std::string& token);
     virtual bool Capture();
+    bool HasDevice() const { return video_fd_ >= 0; }
+    bool IsStreaming() const { return streaming_on_ && video_fd_ >= 0; }
+    uint32_t sensor_format() const { return sensor_format_; }
+    uint16_t sensor_width() const { return sensor_width_; }
+    uint16_t sensor_height() const { return sensor_height_; }
+    // Thread-safe non-blocking downscaled RGB565 frame grab via ESP32-P4 PPA SRM for face tracking / PiP.
+    bool GrabScaledRgb565(uint16_t* dst, size_t dst_bytes, uint16_t dst_w, uint16_t dst_h,
+                          bool mirror_x = false);
     // 翻转控制函数
     virtual bool SetHMirror(bool enabled) override;
     virtual bool SetVFlip(bool enabled) override;

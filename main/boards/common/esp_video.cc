@@ -32,6 +32,10 @@
 #endif                // CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
 #include <esp_log.h>  // should be after LOCAL_LOG_LEVEL definition
 
+#ifdef CONFIG_SOC_PPA_SUPPORTED
+#include "driver/ppa.h"
+#endif
+
 #ifdef CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
 #ifdef CONFIG_IDF_TARGET_ESP32P4
 #include "driver/ppa.h"
@@ -191,10 +195,8 @@ EspVideo::EspVideo(const esp_video_init_config_t& config,
 
     struct v4l2_format setformat = {};
     setformat.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-#ifdef CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
     sensor_width_ = format.fmt.pix.width;
     sensor_height_ = format.fmt.pix.height;
-#endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
     setformat.fmt.pix.width = format.fmt.pix.width;
     setformat.fmt.pix.height = format.fmt.pix.height;
 
@@ -206,16 +208,20 @@ EspVideo::EspVideo(const esp_video_init_config_t& config,
 
     // esp_video 2.x uses the packed YUYV/UYVY FOURCC values. Keep YUV422P
     // for compatibility with esp_video 1.x, where it was used for YUYV data.
-#if defined(CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE) && defined(CONFIG_SOC_PPA_SUPPORTED)
+    // On ESP32-P4 (CONFIG_SOC_PPA_SUPPORTED), prefer RGB565 first:
+    //  - Native ISP output format on ESP32-P4 (2 bytes/px vs 3 bytes/px RGB24)
+    //  - Supported by hardware PPA SRM on ALL ESP32-P4 silicon revisions (including prev3 < v3.0,
+    //    where PPA SRM hardware does NOT support YUV422 UYVY/YUYV!)
+#if defined(CONFIG_SOC_PPA_SUPPORTED)
     auto get_rank = [](uint32_t fmt) -> int {
         switch (fmt) {
-            case V4L2_PIX_FMT_RGB24:
-                return 0;
             case V4L2_PIX_FMT_RGB565:
-            case V4L2_PIX_FMT_RGB565X:  // byte-swapped to RGB565 in Capture()
+            case V4L2_PIX_FMT_RGB565X:  // byte-swapped to RGB565
+                return 0;
+            case V4L2_PIX_FMT_RGB24:
                 return 1;
 #ifdef CONFIG_XIAOZHI_ENABLE_HARDWARE_JPEG_ENCODER
-            case V4L2_PIX_FMT_YUV420:  // 软件 JPEG 编码器不支持 YUV420 格式
+            case V4L2_PIX_FMT_YUV420:
                 return 2;
 #endif  // CONFIG_XIAOZHI_ENABLE_HARDWARE_JPEG_ENCODER
             case V4L2_PIX_FMT_YUYV:
@@ -360,18 +366,21 @@ EspVideo::EspVideo(const esp_video_init_config_t& config,
             EspVideo* self = static_cast<EspVideo*>(arg);
             uint16_t capture_count = 0;
             TickType_t start = xTaskGetTickCount();
-            TickType_t duration = 5000 / portTICK_PERIOD_MS;  // 5s
+            TickType_t duration = 1500 / portTICK_PERIOD_MS;  // 1.5s ISP AE/AWB warmup
             while ((xTaskGetTickCount() - start) < duration) {
                 struct v4l2_buffer buf = {};
                 buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
                 buf.memory = V4L2_MEMORY_MMAP;
-                if (ioctl(self->video_fd_, VIDIOC_DQBUF, &buf) != 0) {
-                    ESP_LOGE(TAG, "VIDIOC_DQBUF failed during init");
-                    vTaskDelay(10 / portTICK_PERIOD_MS);
-                    continue;
-                }
-                if (ioctl(self->video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                    ESP_LOGE(TAG, "VIDIOC_QBUF failed during init");
+                {
+                    std::lock_guard<std::mutex> lock(self->v4l2_mutex_);
+                    if (ioctl(self->video_fd_, VIDIOC_DQBUF, &buf) != 0) {
+                        ESP_LOGE(TAG, "VIDIOC_DQBUF failed during init");
+                        vTaskDelay(10 / portTICK_PERIOD_MS);
+                        continue;
+                    }
+                    if (ioctl(self->video_fd_, VIDIOC_QBUF, &buf) != 0) {
+                        ESP_LOGE(TAG, "VIDIOC_QBUF failed during init");
+                    }
                 }
                 capture_count++;
             }
@@ -420,6 +429,13 @@ void EspVideo::ConfigureOrientation(SensorOrientationCallback callback) {
 }
 
 EspVideo::~EspVideo() {
+    std::lock_guard<std::mutex> lock(v4l2_mutex_);
+#ifdef CONFIG_SOC_PPA_SUPPORTED
+    if (scale_ppa_client_ != nullptr) {
+        ppa_unregister_client(static_cast<ppa_client_handle_t>(scale_ppa_client_));
+        scale_ppa_client_ = nullptr;
+    }
+#endif
     if (streaming_on_ && video_fd_ >= 0) {
         int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         ioctl(video_fd_, VIDIOC_STREAMOFF, &type);
@@ -442,11 +458,133 @@ void EspVideo::SetExplainUrl(const std::string& url, const std::string& token) {
     explain_token_ = token;
 }
 
+bool EspVideo::GrabScaledRgb565(uint16_t* dst, size_t dst_bytes, uint16_t dst_w, uint16_t dst_h,
+                                bool mirror_x) {
+#ifndef CONFIG_SOC_PPA_SUPPORTED
+    (void)dst;
+    (void)dst_bytes;
+    (void)dst_w;
+    (void)dst_h;
+    (void)mirror_x;
+    return false;
+#else
+    if (dst == nullptr || dst_w == 0 || dst_h == 0 ||
+        dst_bytes < static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * sizeof(uint16_t)) {
+        return false;
+    }
+    if (!streaming_on_ || video_fd_ < 0 || sensor_width_ == 0 || sensor_height_ == 0) {
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lock(v4l2_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return false;
+    }
+
+    ppa_srm_color_mode_t in_cm = PPA_SRM_COLOR_MODE_RGB565;
+    bool byte_swap = false;
+    switch (sensor_format_) {
+        case V4L2_PIX_FMT_RGB565:
+            in_cm = PPA_SRM_COLOR_MODE_RGB565;
+            break;
+        case V4L2_PIX_FMT_RGB565X:
+            in_cm = PPA_SRM_COLOR_MODE_RGB565;
+            byte_swap = true;
+            break;
+        case V4L2_PIX_FMT_RGB24:
+            in_cm = PPA_SRM_COLOR_MODE_RGB888;
+            break;
+        case V4L2_PIX_FMT_YUYV:
+        case V4L2_PIX_FMT_YUV422P:
+            in_cm = PPA_SRM_COLOR_MODE_YUV422_YUYV;
+            break;
+        case V4L2_PIX_FMT_UYVY:
+            in_cm = PPA_SRM_COLOR_MODE_YUV422_UYVY;
+            break;
+        case V4L2_PIX_FMT_YUV420:
+            in_cm = PPA_SRM_COLOR_MODE_YUV420;
+            break;
+        default:
+            return false;
+    }
+
+    if (scale_ppa_client_ == nullptr) {
+        ppa_client_config_t ppa_cfg = {};
+        ppa_cfg.oper_type = PPA_OPERATION_SRM;
+        ppa_cfg.max_pending_trans_num = 1;
+        ppa_cfg.data_burst_length = PPA_DATA_BURST_LENGTH_64;
+        ppa_client_handle_t client = nullptr;
+        if (ppa_register_client(&ppa_cfg, &client) != ESP_OK || client == nullptr) {
+            return false;
+        }
+        scale_ppa_client_ = client;
+    }
+
+    struct v4l2_buffer buf = {};
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(video_fd_, VIDIOC_DQBUF, &buf) != 0) {
+        return false;
+    }
+
+    bool ok = false;
+    if (buf.index < mmap_buffers_.size() && mmap_buffers_[buf.index].start != nullptr) {
+        ppa_srm_oper_config_t srm = {};
+        srm.in.buffer = mmap_buffers_[buf.index].start;
+        srm.in.pic_w = sensor_width_;
+        srm.in.pic_h = sensor_height_;
+        srm.in.block_w = sensor_width_;
+        srm.in.block_h = sensor_height_;
+        srm.in.block_offset_x = 0;
+        srm.in.block_offset_y = 0;
+        srm.in.srm_cm = in_cm;
+        srm.in.yuv_range = PPA_COLOR_RANGE_FULL;
+        srm.in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601;
+
+        srm.out.buffer = dst;
+        srm.out.buffer_size = static_cast<uint32_t>(dst_bytes);
+        srm.out.pic_w = dst_w;
+        srm.out.pic_h = dst_h;
+        srm.out.block_offset_x = 0;
+        srm.out.block_offset_y = 0;
+        srm.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+
+        srm.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
+        srm.scale_x = static_cast<float>(dst_w) / static_cast<float>(sensor_width_);
+        srm.scale_y = static_cast<float>(dst_h) / static_cast<float>(sensor_height_);
+        srm.mirror_x = mirror_x;
+        srm.mirror_y = false;
+        srm.rgb_swap = false;
+        srm.byte_swap = byte_swap;
+        srm.mode = PPA_TRANS_MODE_BLOCKING;
+
+        esp_err_t ppa_err =
+            ppa_do_scale_rotate_mirror(static_cast<ppa_client_handle_t>(scale_ppa_client_), &srm);
+        ok = (ppa_err == ESP_OK);
+        if (!ok) {
+            static bool logged_once = false;
+            if (!logged_once) {
+                logged_once = true;
+                ESP_LOGE(TAG, "GrabScaledRgb565 PPA failed: %s (fmt=0x%08lx %ux%u -> %ux%u)",
+                         esp_err_to_name(ppa_err), static_cast<unsigned long>(sensor_format_),
+                         sensor_width_, sensor_height_, dst_w, dst_h);
+            }
+        }
+    }
+
+    if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
+        ESP_LOGW(TAG, "GrabScaledRgb565: VIDIOC_QBUF failed");
+    }
+    return ok;
+#endif
+}
+
 bool EspVideo::Capture() {
     if (encoder_thread_.joinable()) {
         encoder_thread_.join();
     }
 
+    std::lock_guard<std::mutex> lock(v4l2_mutex_);
     if (!streaming_on_ || video_fd_ < 0) {
         ESP_LOGE(TAG, "Capture failed: camera did not initialize (streaming_on_=%d, video_fd_=%d)",
                  streaming_on_, video_fd_);
